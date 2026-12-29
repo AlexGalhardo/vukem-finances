@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/AlexGalhardo/vukem/database"
 	"github.com/AlexGalhardo/vukem/errs"
@@ -43,6 +44,9 @@ func onlyOwnerError(names []string) error {
 func (s *Service) RequestAccountDeletion(ctx context.Context, u models.User) error {
 	now := s.now().UTC()
 	purgeAt := now.Add(GracePeriod)
+	// The date tells this request from the ones made for a workspace alone, and
+	// Postgres keeps no more than microseconds of it.
+	requestedAt := now.Truncate(time.Microsecond)
 
 	var alone []int64
 
@@ -70,6 +74,10 @@ func (s *Service) RequestAccountDeletion(ctx context.Context, u models.User) err
 			}
 
 			if ws.PendingDeletion() {
+				if at := ws.DeletionRequestedAt.V; !requestedAt.After(at) {
+					requestedAt = at.UTC().Truncate(time.Microsecond).Add(time.Microsecond)
+				}
+
 				continue
 			}
 
@@ -92,7 +100,7 @@ func (s *Service) RequestAccountDeletion(ctx context.Context, u models.User) err
 
 		for _, id := range alone {
 			if _, err := orm.QueryOf[models.Workspace](tx).Where("id", id).Update(ctx, orm.Set{
-				"state": models.StatePendingDeletion, "purge_at": purgeAt, "deletion_requested_at": now,
+				"state": models.StatePendingDeletion, "purge_at": purgeAt, "deletion_requested_at": requestedAt,
 				"deletion_requested_by": u.ID, "purge_error": "",
 			}); err != nil {
 				return err
@@ -104,7 +112,7 @@ func (s *Service) RequestAccountDeletion(ctx context.Context, u models.User) err
 		}
 
 		if _, err := orm.QueryOf[models.User](tx).Where("id", u.ID).Update(ctx, orm.Set{
-			"deletion_requested_at": now, "purge_at": purgeAt,
+			"deletion_requested_at": requestedAt, "purge_at": purgeAt,
 		}); err != nil {
 			return err
 		}
