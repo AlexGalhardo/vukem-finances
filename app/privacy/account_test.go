@@ -3,12 +3,15 @@ package privacy_test
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/AlexGalhardo/vukem/orm"
+	"github.com/AlexGalhardo/vukem/vukemtest"
 
 	"github.com/AlexGalhardo/vukem-finances/app/accounts"
 	"github.com/AlexGalhardo/vukem-finances/app/models"
 	"github.com/AlexGalhardo/vukem-finances/app/workspaces"
+	"github.com/AlexGalhardo/vukem-finances/bootstrap"
 )
 
 func (w *world) withAccess(t *testing.T) {
@@ -196,6 +199,57 @@ func TestAccountDeletionCancelBringsBackWhatWentWithIt(t *testing.T) {
 
 	if statusOf(w.svc.CancelAccountDeletion(t.Context(), w.owner)) != http.StatusConflict {
 		t.Error("cancelling an active account must be refused")
+	}
+}
+
+// Two requests can read the same instant from the clock, which on Windows moves
+// in steps. The one of the workspace must still not count as part of the account's.
+func TestAccountDeletionCancelTellsRequestsOfOneInstantApart(t *testing.T) {
+	t.Parallel()
+
+	instant := time.Now().UTC()
+	app := vukemtest.New(t, bootstrap.New, vukemtest.Options{
+		Env:   map[string]string{"APP_EDITION": "saas"},
+		Clock: func() time.Time { return instant },
+	})
+	w := newWorld(t, app, "ana@example.com")
+
+	var waiting []int64
+
+	for _, name := range []string{"Side project", "Old shop"} {
+		ws, err := w.ws.Create(t.Context(), w.owner, name, "USD")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := w.svc.RequestWorkspaceDeletion(workspaces.WithTenant(t.Context(), ws.ID), w.owner, name); err != nil {
+			t.Fatal(err)
+		}
+
+		waiting = append(waiting, ws.ID)
+	}
+
+	if err := w.svc.RequestAccountDeletion(t.Context(), w.owner); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := w.svc.CancelAccountDeletion(t.Context(), w.owner); err != nil {
+		t.Fatal(err)
+	}
+
+	if w.user(t, w.owner.ID).PendingDeletion() || w.reload(t).PendingDeletion() {
+		t.Error("cancel left the account or its workspace pending")
+	}
+
+	db, err := app.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range waiting {
+		if ws, err := orm.QueryOf[models.Workspace](db).Find(t.Context(), id); err != nil || !ws.PendingDeletion() {
+			t.Errorf("workspace %q, deleted on its own, must keep waiting: %v", ws.Name, err)
+		}
 	}
 }
 
